@@ -22,25 +22,28 @@ import (
 	"github.com/mmpx12/optionparser"
 )
 
+const maxConsecutiveSkips = 3
+
 var (
-	usr     string
-	format  string
-	proxy   string
-	update  bool
-	onlyrtw bool
-	onlymtw bool
-	vidz    bool
-	imgs    bool
-	urlOnly bool
-	debug   bool
-	version = "1.15.1"
-	scraper *twitterscraper.Scraper
-	client  *http.Client
-	size    = "orig"
-	datefmt = "2006-01-02"
+	usr      string
+	format   string
+	proxy    string
+	update   bool
+	onlyrtw  bool
+	onlymtw  bool
+	isSearch bool
+	vidz     bool
+	imgs     bool
+	urlOnly  bool
+	debug    bool
+	version  = "1.16.0"
+	scraper  *twitterscraper.Scraper
+	client   *http.Client
+	size     = "orig"
+	datefmt  = "2006-01-02"
 
 	// Queue limiter: Allows a MAXIMUM of 3 downloads at the exact same time
-	downloadSem = make(chan struct{}, 3) 
+	downloadSem = make(chan struct{}, 3)
 )
 
 // prepareImageURL safely injects the ?name=orig parameter without corrupting existing query strings.
@@ -57,13 +60,9 @@ func prepareImageURL(rawURL string, targetSize string) string {
 	return parsed.String()
 }
 
-func download(wg *sync.WaitGroup, tweet interface{}, rawURL string, filetype string, output string, dwn_type string) {
-	// Keep the queue limiter so we don't spawn 50 aria2 instances and crash your PC
-	downloadSem <- struct{}{}
-	defer func() { <-downloadSem }()
-	defer wg.Done()
-
-	urlToFetch := rawURL
+// resolveMediaTarget builds the clean fetch URL, directory, filename, and full path synchronously
+// so we can check for consecutive already-downloaded files in exact chronological tweet order.
+func resolveMediaTarget(tweet interface{}, rawURL string, filetype string, output string) (urlToFetch, dir, name, targetPath string) {
 	if strings.HasPrefix(filetype, "img") || filetype == "rtimg" {
 		urlToFetch = prepareImageURL(rawURL, size)
 	} else {
@@ -71,7 +70,7 @@ func download(wg *sync.WaitGroup, tweet interface{}, rawURL string, filetype str
 	}
 
 	segments := strings.Split(urlToFetch, "/")
-	name := segments[len(segments)-1]
+	name = segments[len(segments)-1]
 	if strings.Contains(name, "?") {
 		name = strings.Split(name, "?")[0]
 	}
@@ -83,28 +82,29 @@ func download(wg *sync.WaitGroup, tweet interface{}, rawURL string, filetype str
 		}
 	}
 
-	var targetPath string
-	dir := output + "/img"
+	dir = output + "/img"
 	if strings.Contains(filetype, "video") {
 		dir = output + "/video"
 	}
-	os.MkdirAll(dir, os.ModePerm)
-	
-	targetPath = dir + "/" + name
 
-	if update {
-		if _, err := os.Stat(targetPath); err == nil {
-			if debug {
-				fmt.Printf("[DEBUG] Skipped (already exists): %s\n", targetPath)
-			}
-			return
-		}
+	targetPath = dir + "/" + name
+	return
+}
+
+func download(wg *sync.WaitGroup, urlToFetch string, dir string, name string) {
+	// Keep the queue limiter so we don't spawn 50 aria2 instances and crash your PC
+	downloadSem <- struct{}{}
+	defer func() { <-downloadSem }()
+	defer wg.Done()
+
+	if urlOnly {
+		fmt.Println(urlToFetch)
+		return
 	}
 
+	os.MkdirAll(dir, os.ModePerm)
+
 	// Tell Go to run aria2c.exe in the background
-	// -x 16 : Use 16 connections per server
-	// -s 16 : Split the file into 16 parts
-	// --console-log-level=error : Keeps your terminal from getting spammed with text
 	cmd := exec.Command("aria2c",
 		"--console-log-level=error",
 		"--summary-interval=0",
@@ -124,7 +124,8 @@ func download(wg *sync.WaitGroup, tweet interface{}, rawURL string, filetype str
 	fmt.Println("Downloaded " + name + " (via aria2)")
 }
 
-func processTweet(wg *sync.WaitGroup, tweet interface{}, output string, rt bool) {
+// processTweet returns true if it hits maxConsecutiveSkips existing files in a row (when -U is enabled).
+func processTweet(wg *sync.WaitGroup, tweet interface{}, output string, rt bool, consecutiveSkips *int) bool {
 	var id string
 	var isRetweet bool
 	var photos []twitterscraper.Photo
@@ -158,7 +159,7 @@ func processTweet(wg *sync.WaitGroup, tweet interface{}, output string, rt bool)
 			}
 		}
 	default:
-		return
+		return false
 	}
 
 	// Skip if it's a retweet and the user didn't ask for retweets
@@ -166,15 +167,21 @@ func processTweet(wg *sync.WaitGroup, tweet interface{}, output string, rt bool)
 		if debug {
 			fmt.Printf("[DEBUG] Skipping %s: Retweet ignored\n", id)
 		}
-		return
+		return false
 	}
 	// Skip if it's NOT a retweet but the user asked ONLY for retweets
 	if onlyrtw && !isRetweet {
 		if debug {
 			fmt.Printf("[DEBUG] Skipping %s: Not a retweet (-R active)\n", id)
 		}
-		return
+		return false
 	}
+
+	type mediaCandidate struct {
+		rawURL   string
+		filetype string
+	}
+	var candidates []mediaCandidate
 
 	if imgs {
 		for _, p := range photos {
@@ -185,8 +192,7 @@ func processTweet(wg *sync.WaitGroup, tweet interface{}, output string, rt bool)
 			if isRetweet {
 				ftype = "rtimg"
 			}
-			wg.Add(1)
-			go download(wg, tweet, p.URL, ftype, output, "user")
+			candidates = append(candidates, mediaCandidate{rawURL: p.URL, filetype: ftype})
 		}
 	}
 
@@ -196,8 +202,169 @@ func processTweet(wg *sync.WaitGroup, tweet interface{}, output string, rt bool)
 			if isRetweet {
 				ftype = "rtvideo"
 			}
-			wg.Add(1)
-			go download(wg, tweet, v.URL, ftype, output, "user")
+			candidates = append(candidates, mediaCandidate{rawURL: v.URL, filetype: ftype})
+		}
+	}
+
+	for _, item := range candidates {
+		urlToFetch, dir, name, targetPath := resolveMediaTarget(tweet, item.rawURL, item.filetype, output)
+
+		if update {
+			if _, err := os.Stat(targetPath); err == nil {
+				*consecutiveSkips++
+				if debug {
+					fmt.Printf("[DEBUG] Skipped existing file (%d/%d): %s\n", *consecutiveSkips, maxConsecutiveSkips, targetPath)
+				} else {
+					fmt.Printf("[SKIP] Already exists (%d/%d): %s\n", *consecutiveSkips, maxConsecutiveSkips, name)
+				}
+
+				if *consecutiveSkips >= maxConsecutiveSkips {
+					return true
+				}
+				continue
+			}
+			// Found a brand-new file to download, so reset the consecutive counter
+			*consecutiveSkips = 0
+		}
+
+		wg.Add(1)
+		go download(wg, urlToFetch, dir, name)
+	}
+
+	return false
+}
+
+func parseUserList(raw string) []string {
+	// Split on commas or whitespace so both -u "accA,accB" and -u "accA accB" work
+	fields := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == ' ' || r == '\t'
+	})
+	var users []string
+	for _, u := range fields {
+		cleaned := strings.TrimPrefix(strings.TrimSpace(u), "@")
+		if cleaned != "" {
+			users = append(users, cleaned)
+		}
+	}
+	return users
+}
+
+func scrapeAccount(targetUser string, baseOutput string, nbrs int, startCursor string, retweet bool, delay64 int64) {
+	accountOutput := targetUser
+	if baseOutput != "" {
+		accountOutput = strings.TrimRight(baseOutput, "/\\") + "/" + targetUser
+	}
+	if vidz {
+		os.MkdirAll(accountOutput+"/video", os.ModePerm)
+	}
+	if imgs {
+		os.MkdirAll(accountOutput+"/img", os.ModePerm)
+	}
+
+	fmt.Printf("\n=======================================================\n")
+	fmt.Printf("Accessing x.com/%s profile timeline...\n", targetUser)
+	fmt.Printf("=======================================================\n")
+
+	profile, err := scraper.GetProfile(targetUser)
+	if err != nil {
+		fmt.Printf("[ERROR] Failed to fetch profile for %s (skipping account): %v\n", targetUser, err)
+		return
+	}
+	fmt.Printf("[DEBUG] Successfully connected to profile: %s (Total Tweets: %d)\n", profile.Name, profile.TweetsCount)
+
+	var wg sync.WaitGroup
+	batchSize := 20
+	totalFetched := 0
+	emptyCount := 0
+	consecutiveSkips := 0
+	cur := startCursor
+
+	for {
+		if totalFetched >= nbrs {
+			fmt.Printf("\n[INFO] Reached requested tweet limit (%d) for %s\n", nbrs, targetUser)
+			break
+		}
+
+		var tweetsSlice []*twitterscraper.Tweet
+		var nextCursor string
+		var err error
+
+		if isSearch {
+			searchQuery := fmt.Sprintf("from:%s", targetUser)
+			tweetsSlice, nextCursor, err = scraper.FetchSearchTweets(searchQuery, batchSize, cur)
+		} else if onlymtw {
+			tweetsSlice, nextCursor, err = scraper.FetchMediaTweets(targetUser, batchSize, cur)
+		} else {
+			tweetsSlice, nextCursor, err = scraper.FetchTweets(targetUser, batchSize, cur)
+		}
+
+		if err != nil {
+			fmt.Printf("\n[ERROR] API rejected the request for %s at cursor '%s': %v\n", targetUser, cur, err)
+			break
+		}
+
+		if len(tweetsSlice) == 0 {
+			emptyCount++
+			if debug {
+				fmt.Printf("[DEBUG] Empty batch received for %s. (Strike %d/3)\n", targetUser, emptyCount)
+			}
+
+			if emptyCount >= 3 {
+				fmt.Printf("\n[FATAL ERROR] Twitter returned 3 empty pages in a row for %s.\n", targetUser)
+				fmt.Println("This usually means X.com changed their timeline JSON structure or no further tweets are accessible.")
+				break
+			}
+
+			if nextCursor == "" || nextCursor == cur {
+				fmt.Printf("\n[INFO] Reached the end of available profile timeline for %s.\n", targetUser)
+				break
+			}
+			cur = nextCursor
+
+			if delay64 > 0 {
+				time.Sleep(time.Duration(delay64) * time.Second)
+			}
+			continue
+		}
+
+		emptyCount = 0
+		upToDateTriggered := false
+
+		for _, tweet := range tweetsSlice {
+			if debug {
+				fmt.Printf("[DEBUG] Processing Tweet ID: %s\n", tweet.ID)
+			} else {
+				fmt.Printf("Found tweet: %s\n", tweet.ID)
+			}
+
+			if processTweet(&wg, tweet, accountOutput, retweet, &consecutiveSkips) {
+				fmt.Printf("\n[INFO] Encountered %d consecutive already-downloaded files for %s. Account is up to date!\n", maxConsecutiveSkips, targetUser)
+				upToDateTriggered = true
+				break
+			}
+			totalFetched++
+			if totalFetched >= nbrs {
+				break
+			}
+		}
+
+		// Always wait for any in-flight downloads queued before stopping or moving to the next batch
+		wg.Wait()
+
+		if upToDateTriggered {
+			break
+		}
+
+		if nextCursor == "" || nextCursor == cur {
+			fmt.Printf("\n[INFO] Reached the end of available profile timeline for %s.\n", targetUser)
+			break
+		}
+
+		fmt.Printf("\n--- Batch Complete (%s) ---\nNext Cursor: %s\n----------------------\n", targetUser, nextCursor)
+		cur = nextCursor
+
+		if delay64 > 0 {
+			time.Sleep(time.Duration(delay64) * time.Second)
 		}
 	}
 }
@@ -278,6 +445,7 @@ func Login(useCookies bool) {
 			f, _ := os.Open("twmd_cookies.json")
 			var cookies []*http.Cookie
 			json.NewDecoder(f).Decode(&cookies)
+			f.Close()
 			scraper.SetCookies(cookies)
 			fmt.Println("Is Logged In:", scraper.IsLoggedIn())
 		}
@@ -288,6 +456,7 @@ func Login(useCookies bool) {
 			f, _ := os.Open("twmd_cookies.json")
 			var cookies []*http.Cookie
 			json.NewDecoder(f).Decode(&cookies)
+			f.Close()
 			scraper.SetCookies(cookies)
 		}
 	}
@@ -367,7 +536,7 @@ func main() {
 	var retweet, all, printversion, nologo, login, useCookies, noreply bool
 	op := optionparser.NewOptionParser()
 	op.Banner = "twmd: Apiless twitter media downloader\n\nUsage:"
-	op.On("-u", "--user USERNAME", "User you want to download", &usr)
+	op.On("-u", "--user USERNAMES", "User(s) to download (comma or quoted-space separated)", &usr)
 	op.On("-t", "--tweet TWEET_ID", "Single tweet to download", &single)
 	op.On("-n", "--nbr NBR", "Number of tweets to download", &nbr)
 	op.On("-i", "--img", "Download images only", &imgs)
@@ -377,8 +546,9 @@ func main() {
 	op.On("-z", "--url", "Print media url without download it", &urlOnly)
 	op.On("-R", "--retweet-only", "Download only retweet", &onlyrtw)
 	op.On("-M", "--mediatweet-only", "Download only media tweet", &onlymtw)
+	op.On("-S", "--search", "Use Search API instead of Timeline", &isSearch)
 	op.On("-s", "--size SIZE", "Choose size between small|normal|large (default large)", &size)
-	op.On("-U", "--update", "Download missing tweet only", &update)
+	op.On("-U", "--update", "Download missing tweet only (stops after 3 consecutive existing files)", &update)
 	op.On("-o", "--output DIR", "Output directory", &output)
 	op.On("-f", "--file-format FORMAT", "Formatted name for the downloaded file", &format)
 	op.On("-d", "--date-format FORMAT", "Apply custom date format", &datefmt)
@@ -419,13 +589,13 @@ func main() {
 	}
 
 	client = &http.Client{
-		Timeout: 60 * time.Second,
+		Timeout: 0,
 		Transport: &http.Transport{
 			DialContext: (&net.Dialer{
-				Timeout: 10 * time.Second,
+				Timeout: 15 * time.Second,
 			}).DialContext,
-			TLSHandshakeTimeout:   10 * time.Second,
-			ResponseHeaderTimeout: 15 * time.Second,
+			TLSHandshakeTimeout:   15 * time.Second,
+			ResponseHeaderTimeout: 30 * time.Second,
 			DisableKeepAlives:     false,
 		},
 	}
@@ -454,7 +624,8 @@ func main() {
 			os.Exit(1)
 		}
 		var singleWg sync.WaitGroup
-		processTweet(&singleWg, tweet, output, true)
+		dummySkips := 0
+		processTweet(&singleWg, tweet, output, true, &dummySkips)
 		singleWg.Wait()
 		os.Exit(0)
 	}
@@ -462,20 +633,7 @@ func main() {
 	if nbr == "" {
 		nbr = "3000"
 	}
-	if output != "" {
-		output = output + "/" + usr
-	} else {
-		output = usr
-	}
-	if vidz {
-		os.MkdirAll(output+"/video", os.ModePerm)
-	}
-	if imgs {
-		os.MkdirAll(output+"/img", os.ModePerm)
-	}
-
 	nbrs, _ := strconv.Atoi(nbr)
-	wg := sync.WaitGroup{}
 
 	if delay == "" {
 		delay = "0"
@@ -483,94 +641,25 @@ func main() {
 	delay64, _ := strconv.ParseInt(delay, 10, 64)
 	scraper.WithDelay(delay64)
 
-// =======================================================
-	// PROFILE SCROLLING LOGIC
-	// =======================================================
-
-	fmt.Printf("Accessing x.com/%s profile timeline...\n", usr)
-	
-	// DIAGNOSTIC TEST: Can we even see the user?
-	profile, err := scraper.GetProfile(usr)
-	if err != nil {
-		fmt.Printf("[ERROR] Failed to fetch profile. Twitter might be blocking your IP/Cookies: %v\n", err)
+	users := parseUserList(usr)
+	if len(users) == 0 {
+		fmt.Println("[ERROR] No valid usernames provided.")
 		os.Exit(1)
 	}
-	fmt.Printf("[DEBUG] Successfully connected to profile: %s (Total Tweets: %d)\n", profile.Name, profile.TweetsCount)
 
-	batchSize := 20 // Twitter's native default is 20. 40 sometimes triggers bot-protection empty pages.
-	totalFetched := 0
-	emptyCount := 0 // Failsafe counter
-
-	for {
-		if totalFetched >= nbrs {
-			fmt.Printf("\n[INFO] Reached requested tweet limit (%d)\n", nbrs)
-			break
+	// Only apply a manual starting cursor if scraping a single account
+	for i, targetUser := range users {
+		startCur := ""
+		if len(users) == 1 {
+			startCur = cur
 		}
+		scrapeAccount(targetUser, output, nbrs, startCur, retweet, delay64)
 
-		var tweetsSlice []*twitterscraper.Tweet
-		var nextCursor string
-		var err error
-
-		if onlymtw {
-			tweetsSlice, nextCursor, err = scraper.FetchMediaTweets(usr, batchSize, cur)
-		} else {
-			tweetsSlice, nextCursor, err = scraper.FetchTweets(usr, batchSize, cur)
-		}
-
-		if err != nil {
-			fmt.Printf("\n[ERROR] API rejected the request at cursor '%s': %v\n", cur, err)
-			break
-		}
-
-		if len(tweetsSlice) == 0 {
-			emptyCount++
-			if debug {
-				fmt.Printf("[DEBUG] Empty batch received. (Strike %d/3)\n", emptyCount)
-			}
-			
-			if emptyCount >= 3 {
-				fmt.Println("\n[FATAL ERROR] Twitter returned 3 empty pages in a row.")
-				fmt.Println("This usually means X.com changed their timeline JSON structure and the scraper library is outdated and broken.")
-				break
-			}
-			
-			if nextCursor == "" || nextCursor == cur {
-				fmt.Println("\n[INFO] Reached the end of available profile timeline (~3,200 tweet limit reached).")
-				break
-			}
-			cur = nextCursor
-			
-			if delay64 > 0 {
-				time.Sleep(time.Duration(delay64) * time.Second)
-			}
-			continue
-		}
-
-		// Reset empty count if we found tweets
-		emptyCount = 0
-
-		for _, tweet := range tweetsSlice {
-			if debug {
-				fmt.Printf("[DEBUG] Processing Tweet ID: %s\n", tweet.ID)
-			} else {
-				fmt.Printf("Found tweet: %s\n", tweet.ID)
-			}
-			processTweet(&wg, tweet, output, retweet)
-			totalFetched++
-		}
-		
-		wg.Wait()
-
-		if nextCursor == "" || nextCursor == cur {
-			fmt.Println("\n[INFO] Reached the end of available profile timeline.")
-			break
-		}
-
-		fmt.Printf("\n--- Batch Complete ---\nNext Cursor: %s\n----------------------\n", nextCursor)
-		cur = nextCursor
-
-		if delay64 > 0 {
+		// Respect the delay before moving on to the next account
+		if i < len(users)-1 && delay64 > 0 {
 			time.Sleep(time.Duration(delay64) * time.Second)
 		}
 	}
+
+	fmt.Println("\n[INFO] All requested accounts finished processing.")
 }
